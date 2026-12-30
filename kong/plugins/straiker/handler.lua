@@ -80,7 +80,7 @@ local http  = require "resty.http"
 -- a captured request and a captured relay. A provider where ai-proxy genuinely
 -- reshapes the traffic would hand us its translation on both halves. If the raw
 -- client bytes must be guaranteed, keep ai-proxy off that route.
-local Straiker = { PRIORITY = 760, VERSION = "0.15.0" }
+local Straiker = { PRIORITY = 760, VERSION = "0.16.0" }
 
 -- ⚠️ **Kong's plugin sandbox is an allowlist, and two things this file used are not
 -- on it.** A handler delivered by the control plane (a Konnect custom policy of type
@@ -508,14 +508,15 @@ local function conversation_id(conf, req, net)
   return "kong-" .. ngx.md5(seed)
 end
 
--- Returns the decoded verdict, or nil plus an error string.
+-- Returns the decoded verdict, or nil, an error string, and `true` when nothing was
+-- sent: Straiker was never contacted, so a denial must not say that it is unreachable.
 -- `session` is the client's `x-claude-code-session-id`, captured in `access`; see
 -- `hint_headers` for why it cannot be read here.
 local function score(conf, payload, session)
   local body = cjson.encode(payload)
-  if not body then return nil, "could not encode the payload" end
+  if not body then return nil, "could not encode the payload", true end
   if #body > conf.max_body_bytes then
-    return nil, "payload above max_body_bytes (" .. #body .. ")"
+    return nil, "payload above max_body_bytes (" .. #body .. ")", true
   end
 
   local httpc = http.new()
@@ -710,17 +711,24 @@ local function wants_stream(raw)
   return type(accept) == "string" and accept:find("text/event-stream", 1, true) ~= nil
 end
 
+-- What a fail-closed denial tells the client. The first sends whoever reads it to
+-- egress and the key. The other two are for a body Straiker was never sent, where the
+-- place to look is the request or the answer itself.
+local DENIED_UNREACHABLE = "Straiker is unreachable and this gateway is fail-closed."
+local DENIED_REQUEST     = "The request body could not be inspected and this gateway is fail-closed."
+local DENIED_ANSWER      = "The model's answer could not be inspected and this gateway is fail-closed."
+
 -- A degraded control must stay visible. Silence here is what makes an outage look
 -- like a clean allow, which is the failure this whole artifact exists to catch.
-local function degraded(conf, phase, err, model, streaming)
+-- `text` is the denial's, for a cause other than Straiker being out of reach.
+local function degraded(conf, phase, err, model, streaming, text)
   log_warn("%s scoring failed: %s", phase, err or "unknown")
   record(phase, "degraded")
   if conf.fail_closed then
     -- The denial is a synthetic 200; without this the streaming relay would
     -- submit it to Straiker as the model's answer.
     ngx.ctx.straiker_denied = true
-    return deny("Straiker is unreachable and this gateway is fail-closed.",
-                model, streaming)
+    return deny(text or DENIED_UNREACHABLE, model, streaming)
   end
   stamp("degraded")
 end
@@ -816,7 +824,7 @@ function Straiker:access(conf)
     -- to do, in the one case where the body was too big to be boring.
     return degraded(conf, "request",
                     "unreadable body (" .. (body_err or "empty body") .. ")", nil,
-                    wants_stream(raw))
+                    wants_stream(raw), DENIED_REQUEST)
   end
 
   -- ⚠️ **A body this parser rejects is an UNSCORED request, not a boring one.**
@@ -829,7 +837,8 @@ function Straiker:access(conf)
   -- be scored with no request to classify it against.
   local req = cjson.decode(raw)
   if type(req) ~= "table" then
-    return degraded(conf, "request", "body is not a JSON object", nil, wants_stream(raw))
+    return degraded(conf, "request", "body is not a JSON object", nil,
+                    wants_stream(raw), DENIED_REQUEST)
   end
 
   -- Kept for the response phase and for the denial's shape. `stream` decides
@@ -862,11 +871,12 @@ function Straiker:access(conf)
   -- A shallow copy: the enrichment must not reach the body Kong forwards upstream.
   local scored = {}
   for k, v in pairs(req) do scored[k] = v end
-  local verdict, err = score(conf,
-                             with_gateway(with_network(ctx, with_identity(conf, ctx, scored))),
-                             ctx.straiker_cc_session)
+  local verdict, err, unsent = score(conf,
+                                     with_gateway(with_network(ctx, with_identity(conf, ctx, scored))),
+                                     ctx.straiker_cc_session)
   if not verdict then
-    return degraded(conf, "request", err, req.model, ctx.straiker_streaming)
+    return degraded(conf, "request", err, req.model, ctx.straiker_streaming,
+                    unsent and DENIED_REQUEST)
   end
 
   local label = verdict_label(verdict) or "unknown"
@@ -946,10 +956,11 @@ if MODE == "buffered" then
     local body = kong.service.response.get_raw_body()
     if not body or body == "" then return end
 
-    local verdict, err = score(conf, answer_envelope(conf, ctx, body, PHASE_BUFFERED),
-                               ctx.straiker_cc_session)
+    local verdict, err, unsent = score(conf, answer_envelope(conf, ctx, body, PHASE_BUFFERED),
+                                       ctx.straiker_cc_session)
     if not verdict then
-      return degraded(conf, "response", err, ctx.straiker_model, ctx.straiker_streaming)
+      return degraded(conf, "response", err, ctx.straiker_model, ctx.straiker_streaming,
+                      unsent and DENIED_ANSWER)
     end
 
     local label = verdict_label(verdict) or "unknown"
