@@ -241,7 +241,7 @@ curl -i -X POST \
 | `fail_closed` | No | `false` | Refuse a request that cannot be scored, because Straiker cannot be reached or because the request body cannot be inspected. When false, traffic passes and the response is stamped `degraded`. |
 | `score_request` | No | `true` | Score the prompt. Turn off on non-inference paths such as token counting. |
 | `score_response` | No | `true` | Score the model's answer. |
-| `max_body_bytes` | No | `10485760` | Skip scoring above this size. |
+| `max_body_bytes` | No | `10485760` | Largest body that is scored. A larger one cannot be inspected: refused when `fail_closed` is true, otherwise passed and stamped `degraded`. |
 | `upstream_api_key` | No | | Model credential the gateway holds, injected on the way out. Vault-referenceable. |
 | `upstream_key_header` | No | `x-api-key` | Header carrying it. Use `authorization` for OpenAI-style providers. |
 | `user_ref` | No | | Fallback attribution, used only when no Kong Consumer is resolved. Vault-referenceable. |
